@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -779,6 +780,27 @@ func (s *Server) EnsureTunnel() (string, error) {
 // challenges an unusual client, counts as alive. Two attempts ride out a
 // momentary blip so a live tunnel is not torn down behind a caller's back.
 func probeOrigin(origin string) error {
+	return probeOriginWithin(origin, tunnelDNSGrace, tunnelDNSPoll)
+}
+
+const (
+	// tunnelDNSGrace is how long a minted quick-tunnel hostname is given to
+	// appear in DNS before its origin is called dead, and tunnelDNSPoll how
+	// often it is looked up meanwhile.
+	tunnelDNSGrace = 90 * time.Second
+	tunnelDNSPoll  = 5 * time.Second
+)
+
+// probeOriginWithin is probeOrigin with the DNS grace window as parameters,
+// so a test can run it without waiting out the real deadline.
+//
+// The two fast attempts distinguish "dead" from "blip". A name error is a
+// third case: a quick tunnel's hostname is minted before it is published in
+// DNS, so the first lookups can fail while the address is about to be live.
+// Purging on that throws away a working tunnel and mints another - the churn
+// that ends in the provider's rate limit - so a name error is retried for the
+// grace window before the origin is called dead.
+func probeOriginWithin(origin string, grace, pause time.Duration) error {
 	client := httppool.With(6 * time.Second)
 	var err error
 	for attempt := 0; attempt < 2; attempt++ {
@@ -798,7 +820,37 @@ func probeOrigin(origin string) error {
 		}
 		return nil
 	}
+	if !isNameResolutionError(err) {
+		return err
+	}
+	var host string
+	if u, uerr := url.Parse(origin); uerr == nil && u.Hostname() != "" {
+		host = u.Hostname()
+	} else {
+		host = origin
+	}
+	deadline := time.Now().Add(grace)
+	for time.Now().Before(deadline) {
+		time.Sleep(pause)
+		if _, lookupErr := net.LookupHost(host); lookupErr != nil {
+			continue
+		}
+		resp, probeErr := client.Get(origin)
+		if probeErr != nil {
+			continue
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+		return nil
+	}
 	return err
+}
+
+// isNameResolutionError reports whether err is DNS failing to find the host,
+// as opposed to the host answering and being unhealthy.
+func isNameResolutionError(err error) bool {
+	var dnsErr *net.DNSError
+	return errors.As(err, &dnsErr) && dnsErr.IsNotFound
 }
 
 // TunnelGone reports whether a tunnel was opened and has since exited.
